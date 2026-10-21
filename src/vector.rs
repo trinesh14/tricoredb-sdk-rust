@@ -22,6 +22,12 @@ pub enum VectorMetric {
     /// closer. An l2 score is therefore `<= 0`, and `-0.02` is nearer than
     /// `-196.0`. See [`VectorHit::score`].
     L2,
+    /// Manhattan distance (the sum of absolute differences), **returned
+    /// negated**, as l2 is.
+    L1,
+    /// Chebyshev distance (the largest absolute difference), **returned
+    /// negated**, as l2 is.
+    Linf,
 }
 
 /// How the search index stores vectors in memory.
@@ -38,6 +44,9 @@ pub enum VectorQuantization {
     /// `int8`-quantized vectors in the index, roughly four times smaller, with
     /// candidates re-ranked against the durable `f32` vectors.
     Int8,
+    /// One sign bit per coordinate plus a per-vector magnitude, about 32 times
+    /// smaller than `f32`, with a wider exact re-rank than `int8` gets.
+    Binary,
 }
 
 /// One stored vector and its metadata.
@@ -1156,6 +1165,8 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(VectorMetric::Dot).unwrap(), "dot");
         assert_eq!(serde_json::to_value(VectorMetric::L2).unwrap(), "l2");
+        assert_eq!(serde_json::to_value(VectorMetric::L1).unwrap(), "l1");
+        assert_eq!(serde_json::to_value(VectorMetric::Linf).unwrap(), "linf");
         assert_eq!(
             serde_json::to_value(VectorQuantization::None).unwrap(),
             "none"
@@ -1163,6 +1174,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(VectorQuantization::Int8).unwrap(),
             "int8"
+        );
+        assert_eq!(
+            serde_json::to_value(VectorQuantization::Binary).unwrap(),
+            "binary"
+        );
+        // And what the server reports reads back as the same variants.
+        for (wire, metric) in [("l1", VectorMetric::L1), ("linf", VectorMetric::Linf)] {
+            assert_eq!(
+                serde_json::from_value::<VectorMetric>(wire.into()).unwrap(),
+                metric
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<VectorQuantization>("binary".into()).unwrap(),
+            VectorQuantization::Binary
         );
     }
 
