@@ -103,6 +103,174 @@ impl StreamEntry {
     }
 }
 
+/// One member of a geospatial set: a point and the bytes that name it.
+///
+/// The set is an ordinary sorted set whose score encodes the position, so
+/// [`Client::cache_zrem`] removes a member and [`Client::cache_zcard`] counts
+/// them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoMember {
+    /// The member's name, as bytes.
+    pub member: Vec<u8>,
+    /// Longitude in degrees, -180..=180.
+    pub lon: f64,
+    /// Latitude in degrees, -85.05..=85.05.
+    pub lat: f64,
+}
+
+impl GeoMember {
+    /// A member at a position.
+    pub fn new(member: impl Into<Vec<u8>>, lon: f64, lat: f64) -> Self {
+        Self {
+            member: member.into(),
+            lon,
+            lat,
+        }
+    }
+
+    fn to_wire(&self) -> Result<Value> {
+        Ok(json!({
+            "member": byte_list(&self.member),
+            "lon": score_value(self.lon, "lon")?,
+            "lat": score_value(self.lat, "lat")?,
+        }))
+    }
+}
+
+/// Where a [`Client::cache_geo_search`] is measured from: a member of the same
+/// key, or a bare point.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeoCenter {
+    /// Centre on an existing member.
+    Member(Vec<u8>),
+    /// Centre on a longitude/latitude.
+    Point {
+        /// Longitude in degrees.
+        lon: f64,
+        /// Latitude in degrees.
+        lat: f64,
+    },
+}
+
+impl GeoCenter {
+    /// Centre on an existing member.
+    pub fn member(member: impl Into<Vec<u8>>) -> Self {
+        GeoCenter::Member(member.into())
+    }
+
+    /// Centre on a point.
+    pub fn point(lon: f64, lat: f64) -> Self {
+        GeoCenter::Point { lon, lat }
+    }
+
+    fn to_wire(&self) -> Result<Value> {
+        Ok(match self {
+            GeoCenter::Member(m) => json!({ "Member": byte_list(m) }),
+            GeoCenter::Point { lon, lat } => json!({"Point": {
+                "lon": score_value(*lon, "lon")?,
+                "lat": score_value(*lat, "lat")?,
+            }}),
+        })
+    }
+}
+
+/// The area a [`Client::cache_geo_search`] covers, in metres. A box is centred
+/// on the point and `width_m` runs east to west.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GeoShape {
+    /// A circle of this radius.
+    Radius {
+        /// The radius in metres.
+        radius_m: f64,
+    },
+    /// An axis-aligned box of this width and height.
+    Box {
+        /// East-west extent in metres.
+        width_m: f64,
+        /// North-south extent in metres.
+        height_m: f64,
+    },
+}
+
+impl GeoShape {
+    /// A circle of `radius_m` metres.
+    pub fn radius(radius_m: f64) -> Self {
+        GeoShape::Radius { radius_m }
+    }
+
+    /// A box `width_m` by `height_m` metres.
+    pub fn rectangle(width_m: f64, height_m: f64) -> Self {
+        GeoShape::Box { width_m, height_m }
+    }
+
+    fn to_wire(self) -> Result<Value> {
+        Ok(match self {
+            GeoShape::Radius { radius_m } => {
+                json!({"Radius": {"radius_m": score_value(radius_m, "radius_m")?}})
+            }
+            GeoShape::Box { width_m, height_m } => json!({"Box": {
+                "width_m": score_value(width_m, "width_m")?,
+                "height_m": score_value(height_m, "height_m")?,
+            }}),
+        })
+    }
+}
+
+/// A position read back by [`Client::cache_geo_pos`].
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct GeoPosition {
+    /// Longitude in degrees.
+    #[serde(default)]
+    pub lon: f64,
+    /// Latitude in degrees.
+    #[serde(default)]
+    pub lat: f64,
+}
+
+/// One member [`Client::cache_geo_search`] found, with its distance from the
+/// centre and its own position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoHit {
+    /// The member's name, as bytes.
+    pub member: Vec<u8>,
+    /// Metres from the search centre.
+    pub distance_m: f64,
+    /// The member's longitude.
+    pub lon: f64,
+    /// The member's latitude.
+    pub lat: f64,
+}
+
+/// What [`Client::cache_xgroup_create`] created.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamGroup {
+    /// Whether the group was created (always true on success; a group that
+    /// already exists is an error).
+    #[serde(default)]
+    pub created: bool,
+    /// The group's name.
+    #[serde(default)]
+    pub group: String,
+    /// The id the group will deliver after.
+    #[serde(default)]
+    pub last: String,
+}
+
+/// One delivered-but-unacknowledged entry, as [`Client::cache_xpending`]
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PendingEntry {
+    /// The entry's id.
+    #[serde(default)]
+    pub id: String,
+    /// The consumer it was delivered to.
+    #[serde(default)]
+    pub consumer: String,
+    /// How many times it has been delivered.
+    #[serde(default)]
+    pub deliveries: i64,
+}
+
 /// One key and its value, as [`Client::cache_mset`] and [`Client::cache_warm`]
 /// take them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1235,6 +1403,182 @@ impl Client {
         body.insert("max_len".into(), json!(max_len));
         let out: Trimmed = self.cache_json(op("XTrim", body), "XTrim")?;
         Ok(out.trimmed)
+    }
+
+    // -- stream consumer groups ----------------------------------------------
+
+    /// Create a consumer group on an existing stream, delivering the entries
+    /// after `start` — `"$"` for only new entries, `"0"` for every entry, or an
+    /// explicit id. The stream must already exist.
+    pub fn cache_xgroup_create(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        group: &str,
+        start: &str,
+    ) -> Result<StreamGroup> {
+        let mut body = ns_key(namespace, key);
+        body.insert("group".into(), json!(group));
+        body.insert("start".into(), json!(start));
+        self.cache_json(op("XGroupCreate", body), "XGroupCreate")
+    }
+
+    /// Read the entries the group has not delivered yet, at most `count`,
+    /// handing them to `consumer`. They stay pending until acknowledged. This
+    /// is a write: it advances the group's position.
+    pub fn cache_xreadgroup(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        group: &str,
+        consumer: &str,
+        count: Option<usize>,
+    ) -> Result<Vec<StreamEntry>> {
+        let mut body = ns_key(namespace, key);
+        body.insert("group".into(), json!(group));
+        body.insert("consumer".into(), json!(consumer));
+        body.insert("count".into(), count.map_or(Value::Null, |c| json!(c)));
+        self.stream_entries(op("XReadGroup", body), "XReadGroup")
+    }
+
+    /// Acknowledge delivered entries, releasing them from the pending set.
+    /// Returns how many of `ids` were pending.
+    pub fn cache_xack(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        group: &str,
+        ids: &[&str],
+    ) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Acked {
+            #[serde(default)]
+            acknowledged: i64,
+        }
+        if ids.is_empty() {
+            return Err(Error::invalid("`ids` must not be empty"));
+        }
+        let mut body = ns_key(namespace, key);
+        body.insert("group".into(), json!(group));
+        body.insert("ids".into(), json!(ids));
+        let out: Acked = self.cache_json(op("XAck", body), "XAck")?;
+        Ok(out.acknowledged)
+    }
+
+    /// The group's delivered-but-unacknowledged entries, in id order.
+    pub fn cache_xpending(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        group: &str,
+    ) -> Result<Vec<PendingEntry>> {
+        #[derive(Deserialize)]
+        struct Pending {
+            #[serde(default)]
+            pending: Vec<PendingEntry>,
+        }
+        let mut body = ns_key(namespace, key);
+        body.insert("group".into(), json!(group));
+        let out: Pending = self.cache_json(op("XPending", body), "XPending")?;
+        Ok(out.pending)
+    }
+
+    // -- geospatial ----------------------------------------------------------
+
+    /// Add members at a position, or move ones already there. Returns how many
+    /// were new and how many moved. A non-finite coordinate is refused before
+    /// anything is sent.
+    pub fn cache_geo_add(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        members: &[GeoMember],
+    ) -> Result<ZAddCounts> {
+        if members.is_empty() {
+            return Err(Error::invalid("`members` must not be empty"));
+        }
+        let members = members
+            .iter()
+            .map(GeoMember::to_wire)
+            .collect::<Result<Vec<Value>>>()?;
+        let mut body = ns_key(namespace, key);
+        body.insert("members".into(), Value::Array(members));
+        self.cache_json(op("GeoAdd", body), "GeoAdd")
+    }
+
+    /// Where each requested member is, in order, `None` where it is absent.
+    pub fn cache_geo_pos(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        members: &[impl AsRef<[u8]>],
+    ) -> Result<Vec<Option<GeoPosition>>> {
+        #[derive(Deserialize)]
+        struct Positions {
+            #[serde(default)]
+            positions: Vec<Option<GeoPosition>>,
+        }
+        let mut body = ns_key(namespace, key);
+        body.insert("members".into(), byte_lists(members, "members")?);
+        let out: Positions = self.cache_json(op("GeoPos", body), "GeoPos")?;
+        Ok(out.positions)
+    }
+
+    /// Metres between two members, or `None` when either is absent.
+    pub fn cache_geo_dist(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<Option<f64>> {
+        #[derive(Deserialize)]
+        struct Dist {
+            #[serde(default)]
+            distance_m: Option<f64>,
+        }
+        let mut body = ns_key(namespace, key);
+        body.insert("from".into(), byte_list(from));
+        body.insert("to".into(), byte_list(to));
+        let out: Dist = self.cache_json(op("GeoDist", body), "GeoDist")?;
+        Ok(out.distance_m)
+    }
+
+    /// Members inside an area, nearest first (or farthest first). Each hit
+    /// carries its distance from the centre and its own position.
+    pub fn cache_geo_search(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        from: GeoCenter,
+        within: GeoShape,
+        farthest_first: bool,
+        limit: Option<u64>,
+    ) -> Result<Vec<GeoHit>> {
+        let mut body = ns_key(namespace, key);
+        body.insert("from".into(), from.to_wire()?);
+        body.insert("within".into(), within.to_wire()?);
+        body.insert("farthest_first".into(), json!(farthest_first));
+        body.insert("limit".into(), limit.map_or(Value::Null, |l| json!(l)));
+        let response = self.send(op("GeoSearch", body))?;
+        let data = response.decode::<Value>("GeoSearch")?;
+        let malformed = || Error::protocol("malformed GeoSearch payload: no members".to_string());
+        data.get("members")
+            .and_then(Value::as_array)
+            .ok_or_else(malformed)?
+            .iter()
+            .map(|hit| {
+                let member = decode_byte_list(hit.get("member").unwrap_or(&Value::Null))?;
+                let number =
+                    |name: &str| hit.get(name).and_then(Value::as_f64).ok_or_else(malformed);
+                Ok(GeoHit {
+                    member,
+                    distance_m: number("distance_m")?,
+                    lon: number("lon")?,
+                    lat: number("lat")?,
+                })
+            })
+            .collect()
     }
 
     // -- many keys, conditions and atomic reads -------------------------------

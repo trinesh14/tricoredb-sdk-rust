@@ -6,6 +6,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- Cache geospatial sets: `cache_geo_add`, `cache_geo_pos`, `cache_geo_dist`
+  and `cache_geo_search`, with the `GeoMember`, `GeoCenter`, `GeoShape`,
+  `GeoPosition` and `GeoHit` types. A set is an ordinary sorted set keyed by
+  position, so `cache_zrem` and `cache_zcard` work on it.
+- Cache stream consumer groups: `cache_xgroup_create`, `cache_xreadgroup`,
+  `cache_xack` and `cache_xpending`, with the `StreamGroup` and `PendingEntry`
+  types.
+- Document filter builders: `DocumentFilter::nin`, `exists`, `regex`,
+  `contains_all`, `elem_match`, `size`, `text`, `prefix`, `geo_box`,
+  `geo_near`, `is_type`, `collated`, `or` and `not`, plus the `Collation`
+  type.
+- Document aggregation stage builders: `AggregateStage::unwind`, `set`,
+  `unset`, `replace_root`, `bucket`, `lookup`, `facet` and `graph_lookup`.
+- `Client::query_cached` and `Client::query_cache_invalidate`: a cache-aside
+  layer over `SELECT`, configured by `QueryCacheOptions`. A TTL is mandatory,
+  the key is a length-framed SHA-256 of the database, statement, bound values
+  and scope, `scope` keeps different identities from sharing an entry, a
+  cached value that is not a tagged result set is rejected rather than served
+  as empty rows, and `stampede` turns on stale-while-revalidate with lease
+  protection. Keying needs no new dependency: a small internal SHA-256 keeps
+  the crate's dependency set unchanged.
+- `Rows` now implements `Serialize`, so a result set can be stored and read
+  back from the cache.
+
+These additions need `tricore-server` **0.1.0-rc.3** or later, the same server
+the 0.3.0 methods need.
+
 ## [0.3.0] - 2026-10-13
 
 Every method added here needs `tricore-server` **0.1.0-rc.3** or later. An

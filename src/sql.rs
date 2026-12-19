@@ -1,8 +1,10 @@
 //! SQL: reads, writes, bound parameters and transactions.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::Client;
@@ -19,7 +21,7 @@ are not the same guarantee. Upgrade the server, or build the statement yourself"
 
 /// A SQL result set: the column names, and each row's values as the server
 /// rendered them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Rows {
     /// Column names, in the order the values come in.
     #[serde(default, deserialize_with = "crate::serde_null::or_default")]
@@ -124,6 +126,110 @@ pub struct TransactionResult {
     pub nested_depth: Option<i64>,
 }
 
+/// How [`Client::query_cached`] caches a result set.
+///
+/// A TTL is always required: the cache is durable and has no memory ceiling by
+/// default, so an entry with no expiry would live forever. Build one with
+/// [`QueryCacheOptions::new`] and adjust it with the chaining setters.
+///
+/// `scope` is the one setting that is about correctness rather than tuning:
+/// two callers that must not share a cached answer — a per-tenant or per-user
+/// query — must pass different scopes, or one will read the other's rows. The
+/// scope is mixed into the key, never sent as data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryCacheOptions {
+    /// How long a freshly computed entry lives.
+    pub ttl: Duration,
+    /// The cache namespace. Keep query-cache entries in their own namespace so
+    /// a limit or a purge can target them.
+    pub namespace: String,
+    /// Override the derived key. Leave `None` to key on the statement, its
+    /// values, the database and the scope.
+    pub key: Option<String>,
+    /// An identity the cached rows belong to, mixed into the key so callers in
+    /// different scopes never share an entry.
+    pub scope: Option<String>,
+    /// Recompute and overwrite even on a hit.
+    pub force: bool,
+    /// Use stale-while-revalidate with stampede protection
+    /// ([`Client::cache_get_fresh`]) instead of a plain get/set.
+    pub stampede: bool,
+    /// In stampede mode, how long an entry stays fresh before one caller is
+    /// asked to recompute it. Defaults to the TTL.
+    pub fresh: Option<Duration>,
+    /// In stampede mode, the name this caller holds a refresh lease under.
+    /// Defaults to a per-call unique id.
+    pub owner: Option<String>,
+    /// In stampede mode, how long the refresh lease lasts.
+    pub lease: Duration,
+}
+
+impl QueryCacheOptions {
+    /// Options that cache for `ttl` in the `query_cache` namespace.
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            namespace: "query_cache".to_string(),
+            key: None,
+            scope: None,
+            force: false,
+            stampede: false,
+            fresh: None,
+            owner: None,
+            lease: Duration::from_secs(5),
+        }
+    }
+
+    /// Set the cache namespace.
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
+    }
+
+    /// Set an explicit key, overriding the derived one.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// Scope the entry to an identity, so callers in other scopes do not read
+    /// it.
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// Recompute and overwrite even on a hit.
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Turn on stale-while-revalidate with stampede protection.
+    pub fn stampede(mut self, stampede: bool) -> Self {
+        self.stampede = stampede;
+        self
+    }
+
+    /// Set the fresh window (stampede mode).
+    pub fn fresh(mut self, fresh: Duration) -> Self {
+        self.fresh = Some(fresh);
+        self
+    }
+
+    /// Name this caller for the refresh lease (stampede mode).
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// Set how long the refresh lease lasts (stampede mode).
+    pub fn lease(mut self, lease: Duration) -> Self {
+        self.lease = lease;
+        self
+    }
+}
+
 impl Client {
     /// Run a statement that is not a `SELECT`: DDL, `INSERT`, `UPDATE`,
     /// `DELETE`, or a transaction script.
@@ -169,6 +275,160 @@ impl Client {
         let body = self.sql_body(sql, params)?;
         let response = self.send(json!({"Sql": {"Query": body}}))?;
         rows_of(&response, "query")
+    }
+
+    /// Run a `SELECT` through a cache-aside layer: on a hit return the cached
+    /// rows, on a miss run the query, cache the rows for the TTL, and return
+    /// them.
+    ///
+    /// The cache is the server's own durable cache, so this spreads the result
+    /// of an expensive read across callers and processes without a second
+    /// store. Two things make it safe to rely on:
+    ///
+    /// - A **TTL is mandatory** ([`QueryCacheOptions::new`] takes it). The
+    ///   cache has no eviction or memory ceiling by default, so an entry with
+    ///   no expiry would accumulate without bound.
+    /// - **Scope** ([`QueryCacheOptions::scope`]) is mixed into the key. A
+    ///   query whose rows depend on who is asking — a tenant id, a user id —
+    ///   must set a scope, or two callers will share one entry and one will
+    ///   read the other's data. The key already includes the database and the
+    ///   bound values; scope covers identity the statement text does not carry.
+    ///
+    /// A cached entry that does not decode as a result set is **rejected**, not
+    /// served as empty rows: a forged or corrupt value cannot make a hit look
+    /// like a legitimate empty answer. Restrict who may write the cache
+    /// namespace (cache writes are a distinct RBAC privilege) so the entries
+    /// this trusts can only come from this path.
+    ///
+    /// ```no_run
+    /// # fn main() -> tricoredb::Result<()> {
+    /// # let mut db = tricoredb::Client::connect(&tricoredb::Options::default())?;
+    /// use std::time::Duration;
+    /// use tricoredb::{params, QueryCacheOptions};
+    /// let opts = QueryCacheOptions::new(Duration::from_secs(30)).scope("tenant-42");
+    /// let rows = db.query_cached(
+    ///     "SELECT id, name FROM orders WHERE tenant = ?",
+    ///     &params!["tenant-42"],
+    ///     &opts,
+    /// )?;
+    /// # let _ = rows;
+    /// # Ok(()) }
+    /// ```
+    pub fn query_cached(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        options: &QueryCacheOptions,
+    ) -> Result<Rows> {
+        let key = self.query_cache_key(sql, params, options);
+        let namespace = options.namespace.clone();
+
+        if options.stampede {
+            return self.query_cached_stampede(sql, params, options, &namespace, &key);
+        }
+
+        if !options.force {
+            if let Some(bytes) = self.cache_get(&namespace, &key)? {
+                return rows_from_cache(&bytes);
+            }
+        }
+        let rows = self.query_params(sql, params)?;
+        let payload = serialize_rows(&rows)?;
+        self.cache_set_ttl(&namespace, &key, &payload, Some(options.ttl))?;
+        Ok(rows)
+    }
+
+    fn query_cached_stampede(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        options: &QueryCacheOptions,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Rows> {
+        let owner = options.owner.clone().unwrap_or_else(unique_owner);
+        let fresh = options.fresh.unwrap_or(options.ttl);
+        // Bounded so a stuck lease-holder cannot pin a caller here forever.
+        for _ in 0..50 {
+            if options.force {
+                return self.recompute_fresh(sql, params, options, namespace, key, fresh);
+            }
+            let read = self.cache_get_fresh(namespace, key, &owner, options.lease)?;
+            match read.state {
+                crate::FreshState::Fresh => {
+                    if let Some(bytes) = read.value {
+                        return rows_from_cache(&bytes);
+                    }
+                }
+                crate::FreshState::Stale => {
+                    if read.refresh {
+                        return self.recompute_fresh(sql, params, options, namespace, key, fresh);
+                    }
+                    if let Some(bytes) = read.value {
+                        return rows_from_cache(&bytes);
+                    }
+                }
+                crate::FreshState::Missing | crate::FreshState::Miss => {
+                    if read.lease {
+                        return self.recompute_fresh(sql, params, options, namespace, key, fresh);
+                    }
+                    let wait = read.retry_after_ms.unwrap_or(50).min(100);
+                    std::thread::sleep(Duration::from_millis(wait));
+                    continue;
+                }
+            }
+            // Fresh/Stale state with no value is a malformed answer: fall back
+            // to recomputing rather than looping.
+            return self.recompute_fresh(sql, params, options, namespace, key, fresh);
+        }
+        // The lease never came our way in time: compute without caching rather
+        // than block forever.
+        self.query_params(sql, params)
+    }
+
+    fn recompute_fresh(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        options: &QueryCacheOptions,
+        namespace: &str,
+        key: &str,
+        fresh: Duration,
+    ) -> Result<Rows> {
+        let rows = self.query_params(sql, params)?;
+        let payload = serialize_rows(&rows)?;
+        self.cache_set_fresh(namespace, key, &payload, fresh, Some(options.ttl))?;
+        Ok(rows)
+    }
+
+    /// Drop the cached entry for a query, so the next [`Client::query_cached`]
+    /// recomputes it. Returns whether an entry was there. Pass the same `sql`,
+    /// `params` and options (namespace, key, scope) the cached call used.
+    pub fn query_cache_invalidate(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        options: &QueryCacheOptions,
+    ) -> Result<bool> {
+        let key = self.query_cache_key(sql, params, options);
+        self.cache_delete(&options.namespace, &key)
+    }
+
+    /// The cache key for a query: a hash of the database, the statement, its
+    /// bound values and the scope, length-framed so no field can bleed into
+    /// the next.
+    fn query_cache_key(&self, sql: &str, params: &[Param], options: &QueryCacheOptions) -> String {
+        if let Some(key) = &options.key {
+            return key.clone();
+        }
+        let params_json = serde_json::to_vec(params).unwrap_or_default();
+        let scope = options.scope.as_deref().unwrap_or("");
+        crate::digest::framed_hex(&[
+            self.database().as_bytes(),
+            sql.as_bytes(),
+            &params_json,
+            scope.as_bytes(),
+        ])
     }
 
     /// Build the `{sql, params}` body.
@@ -320,6 +580,56 @@ fn rows_of(response: &Response, what: &str) -> Result<Rows> {
     let data = response.expect("Rows", what)?;
     serde_json::from_value(data.clone())
         .map_err(|e| Error::protocol(format!("malformed Rows payload: {e}")))
+}
+
+/// Encode a result set for the cache as a tagged JSON object, so a cached entry
+/// is self-describing and a value written for another purpose cannot be
+/// mistaken for one.
+fn serialize_rows(rows: &Rows) -> Result<Vec<u8>> {
+    let payload = json!({"__tricore_query_cache__": 1, "rows": rows});
+    serde_json::to_vec(&payload)
+        .map_err(|e| Error::protocol(format!("cannot encode rows for the cache: {e}")))
+}
+
+/// Decode a cached result set, rejecting anything that is not one.
+///
+/// A plain [`Rows`] deserialize would read `{}` or any object as an empty
+/// result, so a forged or unrelated cache value would surface as a legitimate
+/// empty answer. Requiring the tag this crate writes means only an entry this
+/// crate cached is served; anything else is an error the caller sees.
+fn rows_from_cache(bytes: &[u8]) -> Result<Rows> {
+    let poisoned =
+        || Error::protocol("a cached query entry is not a result set and was rejected".to_string());
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| poisoned())?;
+    let object = value.as_object().ok_or_else(poisoned)?;
+    if object
+        .get("__tricore_query_cache__")
+        .and_then(Value::as_u64)
+        != Some(1)
+    {
+        return Err(poisoned());
+    }
+    let rows = object.get("rows").ok_or_else(poisoned)?;
+    // Reject a payload whose rows field is not the expected shape, rather than
+    // letting serde default a malformed one to empty.
+    if !rows.is_object()
+        || !rows.get("columns").map(Value::is_array).unwrap_or(false)
+        || !rows.get("rows").map(Value::is_array).unwrap_or(false)
+    {
+        return Err(poisoned());
+    }
+    serde_json::from_value(rows.clone()).map_err(|_| poisoned())
+}
+
+/// A per-call unique owner id for stampede leases, when the caller named none.
+fn unique_owner() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("qc-{nanos}-{n}")
 }
 
 /// Assemble `BEGIN; …; COMMIT` and the flat parameter list that goes with it.

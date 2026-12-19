@@ -57,6 +57,7 @@
 
 mod cache;
 mod client;
+mod digest;
 mod document;
 mod error;
 mod frame;
@@ -77,13 +78,13 @@ mod wire;
 pub use crate::cache::{
     BitOpKind, CacheCommand, CacheEntry, CacheEvictionStats, CacheExpiry, CacheKeyInfo, CacheLock,
     CacheLockRenewal, CacheMemoryStats, CachePair, CacheReply, CacheStats, ChannelMessage,
-    CompareAndSwap, ExpireAtOutcome, FreshRead, FreshState, ListEnd, NamespaceLimit,
-    PolledMessages, ScoreBound, ScoredMember, SetCondition, StreamEntry, TrimCounts, WarmCounts,
-    ZAddCounts,
+    CompareAndSwap, ExpireAtOutcome, FreshRead, FreshState, GeoCenter, GeoHit, GeoMember,
+    GeoPosition, GeoShape, ListEnd, NamespaceLimit, PendingEntry, PolledMessages, ScoreBound,
+    ScoredMember, SetCondition, StreamEntry, StreamGroup, TrimCounts, WarmCounts, ZAddCounts,
 };
 pub use crate::client::Client;
 pub use crate::document::{
-    AccumulatorOp, AggregateStage, BulkOp, BulkWriteResult, CollectionOptions, Document,
+    AccumulatorOp, AggregateStage, BulkOp, BulkWriteResult, Collation, CollectionOptions, Document,
     DocumentCommit, DocumentFilter, DocumentIndex, DocumentPlan, DocumentSchema, DocumentStats,
     DocumentUpdate, ExplainOptions, FieldRule, FieldType, GroupAccumulator, GroupKey, IndexRebuild,
     PurgeCounts, ReplaceOptions, ReplaceResult, ReturnDocument, SortKey, UpdateCounts,
@@ -110,7 +111,7 @@ pub use crate::options::{
 pub use crate::params::Param;
 pub use crate::pool::Pool;
 pub use crate::response::Response;
-pub use crate::sql::{Rows, Statement, TransactionResult};
+pub use crate::sql::{QueryCacheOptions, Rows, Statement, TransactionResult};
 pub use crate::vector::{
     AnnIndex, Embedding, FilterStrategy, FusedHit, FusedSearchResult, FusionMethod, NamedVector,
     RecallOptions, ScoreMetric, SparseVector, TextUpsert, VectorAlias, VectorCollectionInfo,

@@ -192,6 +192,51 @@ with `ErrorKind::FeatureNotGranted` **before anything is sent**. They never fall
 back to pasting values into the statement text: escaping and binding are not the
 same guarantee.
 
+### Caching a query
+
+`query_cached` puts a cache-aside layer over a `SELECT`: a hit returns the
+cached rows, a miss runs the query, caches the rows for the TTL and returns
+them. It uses the server's own durable cache, so the result is shared across
+callers and processes without a second store.
+
+```rust,no_run
+# fn main() -> tricoredb::Result<()> {
+# let mut db = tricoredb::Client::connect(&tricoredb::Options::default())?;
+use std::time::Duration;
+use tricoredb::{params, QueryCacheOptions};
+
+let opts = QueryCacheOptions::new(Duration::from_secs(30)).scope("tenant-42");
+let rows = db.query_cached(
+    "SELECT id, name FROM orders WHERE tenant = ?",
+    &params!["tenant-42"],
+    &opts,
+)?;
+// After a write, drop the entry so the next read recomputes it.
+db.query_cache_invalidate("SELECT id, name FROM orders WHERE tenant = ?", &params!["tenant-42"], &opts)?;
+# let _ = rows; Ok(()) }
+```
+
+Two settings are about correctness, not tuning:
+
+- **A TTL is mandatory** (`QueryCacheOptions::new` takes it). The cache is
+  durable and has no memory ceiling by default, so an entry with no expiry
+  would accumulate without bound. Keep query-cache entries in their own
+  namespace (`namespace`, `query_cache` by default) so `cache_set_namespace_limit`
+  and `cache_purge_expired` can bound and sweep them.
+- **`scope`** is mixed into the key. A query whose rows depend on who is
+  asking — a tenant id, a user id — must set a scope, or two callers will
+  share one entry and one will read the other's data. The key already covers
+  the database and the bound values; scope covers identity the statement text
+  does not carry.
+
+A cached value that does not decode as a result set this crate wrote is
+**rejected**, not served as empty rows, so a forged or unrelated value cannot
+masquerade as a legitimate empty answer. Cache writes are a distinct RBAC
+privilege — restrict who may write the namespace so the entries this trusts can
+only come from this path. `stampede(true)` switches the read to
+stale-while-revalidate with lease protection (`cache_get_fresh`), so under load
+one caller recomputes while the rest serve the last good rows.
+
 ## Transactions
 
 Two kinds, and they are not interchangeable.
@@ -311,6 +356,8 @@ Added in 0.3.0, for server 0.1.0-rc.3 and later:
 | Lists, sets, hashes | `cache_lmove`, `cache_ltrim`, `cache_blpop`, `cache_brpop`, `cache_sunion`, `cache_sinter`, `cache_sdiff`, `cache_srand_member`, `cache_hincr_by` |
 | Pipelines and scripts | `cache_pipeline`, `cache_transaction`, `cache_script_load`, `cache_script_run` |
 | Publish and poll | `cache_publish`, `cache_poll` |
+| Geospatial | `cache_geo_add`, `cache_geo_pos`, `cache_geo_dist`, `cache_geo_search` |
+| Stream consumer groups | `cache_xgroup_create`, `cache_xreadgroup`, `cache_xack`, `cache_xpending` |
 | Node and database | `cache_stats`, `cache_hot_keys`, `cache_purge_expired`, `cache_flush_database`, `cache_set_namespace_limit`, `cache_get_namespace_limit` |
 
 ```rust,no_run
@@ -378,6 +425,33 @@ let totals = db.document_aggregate("orders", &[
     ),
 ])?;
 # let _ = totals; Ok(()) }
+```
+
+Beyond the comparisons above, `DocumentFilter` builds `nin`, `exists`,
+`regex`, `contains_all`, `elem_match`, `size`, `text`, `prefix`, `geo_box`,
+`geo_near`, `is_type`, `collated`, `or` and `not`; `collated` takes a
+`Collation` so string comparisons inside it can ignore case. `AggregateStage`
+builds `unwind`, `set`, `unset`, `replace_root`, `bucket`, `lookup`, `facet`
+and `graph_lookup` alongside the stages above.
+
+```rust,no_run
+# fn main() -> tricoredb::Result<()> {
+# let mut db = tricoredb::Client::connect(&tricoredb::Options::default())?;
+use tricoredb::{AggregateStage, DocumentFilter};
+
+// Products tagged both "sale" and "new", near a point, case-insensitive brand.
+let near = db.document_find("products", &DocumentFilter::and([
+    DocumentFilter::contains_all("tags", ["sale", "new"]),
+    DocumentFilter::geo_near("loc", [73.85, 18.52], 5000.0),
+    DocumentFilter::prefix("brand", "acme", true),
+]))?;
+
+// Join each order to its customer, then split by one document per line item.
+let enriched = db.document_aggregate("orders", &[
+    AggregateStage::lookup("customers", "customer_id", "id", "customer"),
+    AggregateStage::unwind("items"),
+])?;
+# let _ = (near, enriched); Ok(()) }
 ```
 
 Also available: `document_insert_with_id`, `document_get`,

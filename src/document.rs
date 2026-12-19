@@ -93,6 +93,130 @@ impl DocumentFilter {
         let filters: Vec<Value> = filters.into_iter().map(|f| f.0).collect();
         DocumentFilter(json!({"And": filters}))
     }
+
+    /// The field exists and is not equal to any of these values. The path must
+    /// resolve: a document missing the field does **not** match. This is not
+    /// MongoDB's `$nin`; spell "missing counts as not-in" as
+    /// `not(is_in(..))`.
+    pub fn nin<V: Into<Value>>(field: &str, values: impl IntoIterator<Item = V>) -> Self {
+        let values: Vec<Value> = values.into_iter().map(Into::into).collect();
+        DocumentFilter(json!({"Nin": {"field": field, "values": values}}))
+    }
+
+    /// The field is present (`exists` true) or absent (`exists` false). A path
+    /// holding `null` counts as present.
+    pub fn exists(field: &str, exists: bool) -> Self {
+        DocumentFilter(json!({"Exists": {"field": field, "exists": exists}}))
+    }
+
+    /// The string field matches this regular expression (Rust `regex` syntax)
+    /// anywhere in it; anchor with `^`/`$` for a whole match.
+    pub fn regex(field: &str, pattern: &str, case_insensitive: bool) -> Self {
+        DocumentFilter(json!({"Regex": {
+            "field": field, "pattern": pattern, "case_insensitive": case_insensitive,
+        }}))
+    }
+
+    /// The array field contains every one of these values (order ignored). An
+    /// empty `values` matches nothing.
+    pub fn contains_all<V: Into<Value>>(field: &str, values: impl IntoIterator<Item = V>) -> Self {
+        let values: Vec<Value> = values.into_iter().map(Into::into).collect();
+        DocumentFilter(json!({"ContainsAll": {"field": field, "values": values}}))
+    }
+
+    /// The array field has at least one element that satisfies `filter`. Paths
+    /// inside `filter` are relative to the element; `""` is the element itself.
+    pub fn elem_match(field: &str, filter: DocumentFilter) -> Self {
+        DocumentFilter(json!({"ElemMatch": {"field": field, "filter": filter.0}}))
+    }
+
+    /// The array field has exactly `size` elements.
+    pub fn size(field: &str, size: usize) -> Self {
+        DocumentFilter(json!({"Size": {"field": field, "size": size}}))
+    }
+
+    /// The text field (a string, or an array of strings) holds any word of
+    /// `query`, or with `match_all` every word. Words are runs of letters and
+    /// digits, compared lowercase; there is no stemming.
+    pub fn text(field: &str, query: &str, match_all: bool) -> Self {
+        DocumentFilter(json!({"Text": {
+            "field": field, "query": query, "match_all": match_all,
+        }}))
+    }
+
+    /// The string field starts with `prefix`.
+    pub fn prefix(field: &str, prefix: &str, case_insensitive: bool) -> Self {
+        DocumentFilter(json!({"Prefix": {
+            "field": field, "prefix": prefix, "case_insensitive": case_insensitive,
+        }}))
+    }
+
+    /// The point field lies in the box from `min` to `max`, each
+    /// `[longitude, latitude]`. A `min` longitude above `max` crosses the
+    /// antimeridian.
+    pub fn geo_box(field: &str, min: [f64; 2], max: [f64; 2]) -> Self {
+        DocumentFilter(json!({"GeoBox": {"field": field, "min": min, "max": max}}))
+    }
+
+    /// The point field lies within `radius_m` metres (great-circle) of
+    /// `center`, `[longitude, latitude]`.
+    pub fn geo_near(field: &str, center: [f64; 2], radius_m: f64) -> Self {
+        DocumentFilter(json!({"GeoNear": {
+            "field": field, "center": center, "radius_m": radius_m,
+        }}))
+    }
+
+    /// The field holds a value of one of these JSON types.
+    pub fn is_type(field: &str, types: impl IntoIterator<Item = FieldType>) -> Self {
+        let types: Vec<FieldType> = types.into_iter().collect();
+        DocumentFilter(json!({"Type": {"field": field, "types": types}}))
+    }
+
+    /// `filter`, with its string comparisons made under `collation`.
+    pub fn collated(collation: Collation, filter: DocumentFilter) -> Self {
+        DocumentFilter(json!({"Collated": {"collation": collation, "filter": filter.0}}))
+    }
+
+    /// At least one of these filters holds. An empty list matches **nothing**
+    /// — the mirror of [`DocumentFilter::and`] on an empty list, which matches
+    /// everything.
+    pub fn or(filters: impl IntoIterator<Item = DocumentFilter>) -> Self {
+        let filters: Vec<Value> = filters.into_iter().map(|f| f.0).collect();
+        DocumentFilter(json!({"Or": filters}))
+    }
+
+    /// The inner filter does not match. Negation is total: because a missing
+    /// path never matches, `not(eq(...))` also returns documents that lack the
+    /// field entirely.
+    ///
+    /// Named for the server's `Not` filter; it is an associated constructor,
+    /// not the `std::ops::Not` operator.
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(filter: DocumentFilter) -> Self {
+        DocumentFilter(json!({"Not": filter.0}))
+    }
+}
+
+/// How string comparisons are made inside a [`DocumentFilter::collated`]
+/// filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Collation {
+    /// Compare strings ignoring case (Unicode lowercase folding).
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// Order runs of digits by numeric value (sorting only).
+    #[serde(default)]
+    pub numeric: bool,
+}
+
+impl Collation {
+    /// Case-insensitive string comparison.
+    pub fn case_insensitive() -> Self {
+        Self {
+            case_insensitive: true,
+            numeric: false,
+        }
+    }
 }
 
 /// Field changes applied to one document: `set` overwrites the value at a dot
@@ -283,6 +407,109 @@ impl AggregateStage {
     /// Replace the documents with one that holds the input count under `field`.
     pub fn count(field: &str) -> Self {
         AggregateStage(json!({"Count": {"field": field}}))
+    }
+
+    /// One output document per element of a field's array (`$unwind`). An empty
+    /// array, a `null` or an absent field yields no row; a non-array value
+    /// passes through unchanged.
+    pub fn unwind(field: &str) -> Self {
+        AggregateStage(json!({"Unwind": field}))
+    }
+
+    /// Set fields on every document (`$set` / `$addFields`). Each value is a
+    /// literal, except a string starting with `$`, which copies the field at
+    /// that path, and `{"$literal": v}`, which sets `v` verbatim.
+    pub fn set(fields: impl IntoIterator<Item = (impl Into<String>, impl Into<Value>)>) -> Self {
+        let map: Map<String, Value> = fields
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        AggregateStage(json!({"Set": map}))
+    }
+
+    /// Remove these paths from every document (`$unset`).
+    pub fn unset(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let paths: Vec<String> = paths.into_iter().map(Into::into).collect();
+        AggregateStage(json!({"Unset": paths}))
+    }
+
+    /// Replace each document with the object at this path (`$replaceRoot`). A
+    /// document where the path is missing or not an object fails the pipeline.
+    pub fn replace_root(path: &str) -> Self {
+        AggregateStage(json!({"ReplaceRoot": path}))
+    }
+
+    /// Group documents into ranges of `group_by`'s value (`$bucket`).
+    /// `boundaries` are ascending values; a value outside every range goes to
+    /// `default`, and without one the pipeline fails. `output` holds the
+    /// accumulators (empty means a `count`).
+    pub fn bucket(
+        group_by: &str,
+        boundaries: impl IntoIterator<Item = impl Into<Value>>,
+        default: Option<impl Into<Value>>,
+        output: impl IntoIterator<Item = GroupAccumulator>,
+    ) -> Self {
+        let boundaries: Vec<Value> = boundaries.into_iter().map(Into::into).collect();
+        let output: Vec<GroupAccumulator> = output.into_iter().collect();
+        AggregateStage(json!({"Bucket": {
+            "group_by": group_by,
+            "boundaries": boundaries,
+            "default": default.map(Into::into),
+            "output": output,
+        }}))
+    }
+
+    /// Join (`$lookup`): add to each document an array `as_field` of the
+    /// documents in `from` (same database) whose `foreign_field` equals this
+    /// document's `local_field`.
+    pub fn lookup(from: &str, local_field: &str, foreign_field: &str, as_field: &str) -> Self {
+        AggregateStage(json!({"Lookup": {
+            "from": from,
+            "local_field": local_field,
+            "foreign_field": foreign_field,
+            "as": as_field,
+        }}))
+    }
+
+    /// Several pipelines over the same input (`$facet`): one document, with
+    /// under each name the array its pipeline gives. A pipeline here may not
+    /// hold another `facet`.
+    pub fn facet(
+        facets: impl IntoIterator<Item = (impl Into<String>, Vec<AggregateStage>)>,
+    ) -> Self {
+        let map: BTreeMap<String, Vec<AggregateStage>> = facets
+            .into_iter()
+            .map(|(k, stages)| (k.into(), stages))
+            .collect();
+        AggregateStage(json!({"Facet": map}))
+    }
+
+    /// Recursive join (`$graphLookup`): add to each document an array
+    /// `as_field` of the documents in `from` reachable from its `start_with`
+    /// value. `max_depth` stops the walk (0: no recursion), `depth_field`
+    /// records each document's depth, and only documents matching `restrict`
+    /// are followed or collected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graph_lookup(
+        from: &str,
+        start_with: &str,
+        connect_from_field: &str,
+        connect_to_field: &str,
+        as_field: &str,
+        max_depth: Option<u32>,
+        depth_field: Option<&str>,
+        restrict: Option<DocumentFilter>,
+    ) -> Self {
+        AggregateStage(json!({"GraphLookup": {
+            "from": from,
+            "start_with": start_with,
+            "connect_from_field": connect_from_field,
+            "connect_to_field": connect_to_field,
+            "as": as_field,
+            "max_depth": max_depth,
+            "depth_field": depth_field,
+            "restrict_search_with_match": restrict.map(|f| f.0),
+        }}))
     }
 }
 
