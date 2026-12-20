@@ -53,14 +53,14 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tricoredb = "0.3"
+tricoredb = "1"
 ```
 
 TLS is on by default. For a build with no cryptography dependencies at all:
 
 ```toml
 [dependencies]
-tricoredb = { version = "0.3", default-features = false }
+tricoredb = { version = "1", default-features = false }
 ```
 
 ## Running a server
