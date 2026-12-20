@@ -1,4 +1,4 @@
-//! The 0.4.0 additions: cache geospatial sets, stream consumer groups, the new
+//! The 1.0.0 additions: cache geospatial sets, stream consumer groups, the new
 //! document filter and aggregation builders, and the cached-query layer.
 //!
 //! The geo and group methods are checked against a scripted peer that answers

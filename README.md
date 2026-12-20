@@ -37,7 +37,7 @@ SQL, documents, vectors, graphs and cache over one native connection.
 ## Requirements
 
 - Rust **1.85** or later, which is what `rustls` and its dependencies need.
-- A TriCoreDB server speaking protocol 1.0 (`tricore-server` 0.1.0-rc.1 or
+- A TriCoreDB server speaking protocol 1.0 (`tricore-server` 1.0.0-rc.1 or
   later). See [Running a server](#running-a-server).
 - The methods added in 0.3.0 — marked below — need `tricore-server`
   **0.1.0-rc.3** or later. An older server does not know those operations and
@@ -73,8 +73,8 @@ The quickest way is the official Docker image,
 the server:
 
 ```bash
-docker run --rm -v tricoredb-dev:/var/lib/tricoredb -e TRICORE_ADMIN_PASSWORD --entrypoint /usr/local/bin/tricore trinesh14/tricoredb:0.1.0-rc.1-r2 auth init-admin --user admin --password-env TRICORE_ADMIN_PASSWORD --data-dir /var/lib/tricoredb/data
-docker run -d --name tricoredb-dev -p 127.0.0.1:8427:8427 -e TRICORE_TLS=off -e TRICORE_ENCRYPTION=off -e TRICORE_MODULES=all -v tricoredb-dev:/var/lib/tricoredb trinesh14/tricoredb:0.1.0-rc.1-r2
+docker run --rm -v tricoredb-dev:/var/lib/tricoredb -e TRICORE_ADMIN_PASSWORD --entrypoint /usr/local/bin/tricore trinesh14/tricoredb:1.0.0-rc.1 auth init-admin --user admin --password-env TRICORE_ADMIN_PASSWORD --data-dir /var/lib/tricoredb/data
+docker run -d --name tricoredb-dev -p 127.0.0.1:8427:8427 -e TRICORE_TLS=off -e TRICORE_ENCRYPTION=off -e TRICORE_MODULES=all -v tricoredb-dev:/var/lib/tricoredb trinesh14/tricoredb:1.0.0-rc.1
 ```
 
 **Anything else:** by default the image runs with **TLS on** and an
